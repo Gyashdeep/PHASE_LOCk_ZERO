@@ -1,157 +1,68 @@
-import streamlit as st
+import json
 import time
-from groq import Groq
+from typing import Any
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
-# --- 1. INDUSTRIAL TERMINAL CONFIGURATION ---
-st.set_page_config(page_title="PHASE-LOCK ZERO", page_icon="💠", layout="wide")
 
-st.markdown("""
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap');
-    
-    .stApp { background-color: #000000; }
-    
-    .terminal-box {
-        background-color: #000000;
-        color: #26ff4e;
-        font-family: 'JetBrains Mono', monospace;
-        padding: 20px;
-        border: 1px solid #26ff4e;
-        height: 520px;
-        overflow-y: auto;
-        white-space: pre-wrap;
-        box-shadow: 0 0 15px rgba(38, 255, 78, 0.2);
-    }
-    
-    p, span, label, .stMetric, .stTextArea textarea { 
-        font-family: 'JetBrains Mono', monospace !important; 
-        color: #26ff4e !important; 
-    }
-    
-    .stMetric { 
-        background-color: #0d0d0d; 
-        border: 1px solid #26ff4e; 
-        padding: 10px; 
-    }
-    
-    h1, h2, h3 { 
-        color: #26ff4e !important; 
-        text-transform: uppercase; 
-        letter-spacing: 2px; 
-    }
-    
-    .stButton>button { 
-        background-color: #000000; 
-        color: #26ff4e; 
-        border: 1px solid #26ff4e; 
-        border-radius: 0px; 
-        width: 100%; 
-        font-family: 'JetBrains Mono', monospace;
-        transition: 0.3s;
-        font-weight: bold;
-    }
-    
-    .stButton>button:hover { 
-        background-color: #26ff4e; 
-        color: #000000; 
-        box-shadow: 0 0 20px #26ff4e;
-    }
+class HandoffPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # Rejects additionalProperties drift
 
-    /* Input area styling */
-    .stTextArea textarea {
-        background-color: #0a0a0a !important;
-        border: 1px solid #26ff4e !important;
-    }
-    </style>
-    """, unsafe_allow_html=True)
+    task_id: str
+    agent_from: str
+    agent_to: str
+    confidence: float
+    summary: str
 
-st.title("💠 PHASE-LOCK ZERO")
-st.subheader("Sovereign Quantum-Clock Governor // Node v2.7.8")
+    @field_validator("confidence")
+    @classmethod
+    def check_conf(cls, v: float) -> float:
+        if not (0.0 <= v <= 1.0):
+            raise ValueError("confidence out of range")
+        return v
 
-# --- 2. AUTHENTICATION & SECRETS ---
-GROQ_API_KEY = st.secrets.get("GROQ_API_KEY")
-if not GROQ_API_KEY:
-    st.error("🚨 CRITICAL FAULT: GROQ_API_KEY NOT FOUND IN SECRETS.")
-    st.stop()
 
-# --- 3. GOVERNOR CONTROLS ---
-with st.sidebar:
-    st.header("⚙️ SYSTEM CONTROL")
-    hz_target = st.slider("Clock Frequency (Hz)", 10, 60, 24)
-    
-    model_mode = st.selectbox("Engine Mode", [
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant"
-    ])
-    
-    max_drift = st.number_input("Max Drift Tolerance (s)", value=2.0, step=0.1)
-    st.markdown("---")
-    st.caption("DEPLOYMENT: RAIPUR_CLUSTER_S1")
-    st.caption(f"LOCAL TIME: {time.strftime('%H:%M:%S')}")
+class LeaseStore:
+    """Drop-in Redis lease/idempotency adapter (use redis.asyncio in prod)."""
 
-# --- 4. ENGINE CORE ---
-def initiate_phase_lock(prompt, display_area, metric_area):
-    client = Groq(api_key=GROQ_API_KEY)
-    interval = 1.0 / hz_target
-    drift_acc = 0.0
-    token_count = 0
-    full_res = ""
-    
-    try:
-        stream = client.chat.completions.create(
-            messages=[
-                {"role": "system", "content": "Industrial Governor Protocol. Deterministic output only. Analyze thermal/power data with high precision."},
-                {"role": "user", "content": prompt}
-            ],
-            model=model_mode,
-            temperature=0.0,
-            stream=True
-        )
+    def __init__(self) -> None:
+        self._leases: dict[str, tuple[str, float]] = {}
+        self._idempotency: dict[str, dict[str, Any]] = {}
+        self.dlq: list[dict[str, Any]] = []
+        self.committed: dict[str, dict[str, Any]] = {}
 
-        start_time = time.perf_counter()
+    def acquire_lease(self, key: str, owner: str, ttl_seconds: float = 2.0) -> bool:
+        now = time.monotonic()
+        cur = self._leases.get(key)
+        if cur is None or cur[1] <= now:
+            self._leases[key] = (owner, now + ttl_seconds)
+            return True
+        return cur[0] == owner
 
-        for chunk in stream:
-            token = chunk.choices[0].delta.content
-            if token:
-                token_count += 1
-                actual_elapsed = time.perf_counter() - start_time
-                scheduled_time = token_count * interval
-                
-                # Precise Sync Calculation
-                phase_error = scheduled_time - actual_elapsed
-                
-                if phase_error > 0:
-                    time.sleep(phase_error)
-                else:
-                    drift_acc += abs(phase_error)
+    def release_lease(self, key: str, owner: str) -> None:
+        cur = self._leases.get(key)
+        if cur and cur[0] == owner:
+            del self._leases[key]
 
-                if drift_acc > max_drift:
-                    st.error("🚨 PHASE LOCK LOST: DRIFT FAULT")
-                    return
+    def process_handoff(self, idempotency_key: str, worker_id: str, raw_payload: str, ttl_seconds: float = 2.0) -> dict[str, Any]:
+        if idempotency_key in self._idempotency:
+            return {"status": "deduplicated", "result": self._idempotency[idempotency_key]}
 
-                full_res += token
-                display_area.markdown(f'<div class="terminal-box">{full_res}█</div>', unsafe_allow_html=True)
-                
-                # Live Telemetry
-                stability = max(0, (1 - (drift_acc / (actual_elapsed if actual_elapsed > 0 else 1))) * 100)
-                metric_area.metric("Clock Stability", f"{stability:.2f}%", f"-{drift_acc:.3f}s Drift")
+        lock_key = f"lock:{idempotency_key}"
+        if not self.acquire_lease(lock_key, worker_id, ttl_seconds=ttl_seconds):
+            return {"status": "locked", "worker_id": worker_id}
 
-    except Exception as e:
-        st.error(f"ENGINE CRITICAL ERROR: {str(e)}")
+        try:
+            parsed = json.loads(raw_payload)
+            validated = HandoffPayload.model_validate(parsed)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            # Quarantine to DLQ instead of silent regex repair
+            record = {"idempotency_key": idempotency_key, "worker_id": worker_id, "reason": str(exc), "raw": raw_payload}
+            self.dlq.append(record)
+            self._idempotency[idempotency_key] = {"status": "dlq"}
+            return {"status": "dlq", "reason": str(exc)}
 
-# --- 5. UI EXECUTION ---
-p_input = st.text_area(
-    "Command Sequence", 
-    value="Analyze thermal gradients for liquid-cooled GPU Cluster 07-A. Execute arbitrage calculation.", 
-    max_chars=1000
-)
-
-if st.button("INITIATE PHASE LOCK"):
-    m1, m2 = st.columns(2)
-    stab_m = m1.empty()
-    stat_m = m2.empty()
-    terminal = st.empty()
-    
-    stat_m.info("SYNCING GOVERNOR...")
-    initiate_phase_lock(p_input, terminal, stab_m)
-    stat_m.success("MISSION COMPLETE // LOCK SECURE")
+        result = {"status": "committed", "task_id": validated.task_id, "agent_to": validated.agent_to}
+        self.committed[validated.task_id] = validated.model_dump()
+        self._idempotency[idempotency_key] = result
+        self.release_lease(lock_key, worker_id)
+        return result
